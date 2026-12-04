@@ -25,20 +25,26 @@
       changed_when: false
 
 
-    - name: Retrieve OS Disk ID for target VM
+    - name: Retrieve OS Disk ID and Region for target VM
       ansible.builtin.command: >
         az vm show -g {{ resource_group }} -n {{ target_vm }}
-        --query "storageProfile.osDisk.managedDisk.id" -o tsv
-      register: os_disk_id
+        --query "{diskId:storageProfile.osDisk.managedDisk.id, location:location}" -o json
+      register: vm_info_raw
       changed_when: false
+
+
+    - name: Parse VM disk and region facts
+      ansible.builtin.set_fact:
+        vm_info: "{{ vm_info_raw.stdout | from_json }}"
 
 
     - name: Create Azure OS Disk Snapshot before decommissioning
       ansible.builtin.command: >
         az snapshot create
         -g {{ resource_group }}
-        -n "snap-{{ target_vm }}-{{ ansible_date_time.date }}"
-        --source "{{ os_disk_id.stdout | trim }}"
+        -l {{ vm_info.location }}
+        -n "snap-{{ target_vm }}-{{ ansible_date_time.date }}-{{ ansible_date_time.hour }}{{ ansible_date_time.minute }}"
+        --source "{{ vm_info.diskId }}"
       register: snapshot_result
 
 
