@@ -1,0 +1,63 @@
+---
+- name: Phase 1 - Load Rollback Metadata & Start Azure VM
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    target_vm: "APP-SRV-01"
+    resource_group: "rg-decom-lab"
+    backup_dir: "/opt/decom_backups"
+  tasks:
+    - name: Read saved AD/DNS backup metadata
+      ansible.builtin.slurp:
+        src: "{{ backup_dir }}/{{ target_vm }}_backup.json"
+      register: backup_file_raw
+
+
+    - name: Parse rollback metadata JSON
+      ansible.builtin.set_fact:
+        rollback_meta: "{{ backup_file_raw.content | b64decode | from_json }}"
+
+
+    - name: Login to Azure CLI using scoped Service Principal
+      ansible.builtin.command: >
+        az login --service-principal
+        -u {{ lookup('env', 'AZ_APP_ID') }}
+        -p {{ lookup('env', 'AZ_PASSWORD') }}
+        --tenant {{ lookup('env', 'AZ_TENANT') }}
+      no_log: true
+      changed_when: false
+
+
+    - name: Start deallocated Azure VM
+      ansible.builtin.command: >
+        az vm start -g {{ resource_group }} -n {{ target_vm }}
+
+
+- name: Phase 2 - Restore AD Computer Account & DNS Record on DC01
+  hosts: dc
+  gather_facts: false
+  vars:
+    target_vm: "APP-SRV-01"
+    domain_name: "lab.local"
+    original_ou: "{{ hostvars['localhost']['rollback_meta']['original_ou'] }}"
+    original_ip: "{{ hostvars['localhost']['rollback_meta']['ip_address'] }}"
+  tasks:
+    - name: Move AD computer back to original OU and re-enable account
+      ansible.windows.win_powershell:
+        script: |
+          $comp = Get-ADComputer -Identity "{{ target_vm }}"
+          Move-ADObject -Identity $comp.DistinguishedName -TargetPath "{{ original_ou }}"
+          Enable-ADAccount -Identity "{{ target_vm }}"
+
+
+    - name: Restore DNS A record from saved backup
+      ansible.windows.win_powershell:
+        script: |
+          $ip = "{{ original_ip }}"
+          if ($ip -ne "") {
+            $existing = Get-DnsServerResourceRecord -ZoneName "{{ domain_name }}" -Name "{{ target_vm }}" -RRType "A" -ErrorAction SilentlyContinue
+            if (-not $existing) {
+              Add-DnsServerResourceRecordA -ZoneName "{{ domain_name }}" -Name "{{ target_vm }}" -IPv4Address $ip
+            }
+          }

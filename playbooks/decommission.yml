@@ -1,0 +1,97 @@
+---
+- name: Phase 1 - Azure OS Disk Snapshot & VM Deallocation (Scream Test)
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    target_vm: "APP-SRV-01"
+    resource_group: "rg-decom-lab"
+    backup_dir: "/opt/decom_backups"
+  tasks:
+    - name: Ensure local backup directory exists
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: "0755"
+
+
+    - name: Login to Azure CLI using scoped Service Principal
+      ansible.builtin.command: >
+        az login --service-principal
+        -u {{ lookup('env', 'AZ_APP_ID') }}
+        -p {{ lookup('env', 'AZ_PASSWORD') }}
+        --tenant {{ lookup('env', 'AZ_TENANT') }}
+      no_log: true
+      changed_when: false
+
+
+    - name: Retrieve OS Disk ID for target VM
+      ansible.builtin.command: >
+        az vm show -g {{ resource_group }} -n {{ target_vm }}
+        --query "storageProfile.osDisk.managedDisk.id" -o tsv
+      register: os_disk_id
+      changed_when: false
+
+
+    - name: Create Azure OS Disk Snapshot before decommissioning
+      ansible.builtin.command: >
+        az snapshot create
+        -g {{ resource_group }}
+        -n "snap-{{ target_vm }}-{{ ansible_date_time.date }}"
+        --source "{{ os_disk_id.stdout | trim }}"
+      register: snapshot_result
+
+
+    - name: Deallocate target VM to start Scream Test hold
+      ansible.builtin.command: >
+        az vm deallocate -g {{ resource_group }} -n {{ target_vm }}
+
+
+- name: Phase 2 - Export Metadata & Clean Up AD/DNS on DC01
+  hosts: dc
+  gather_facts: false
+  vars:
+    target_vm: "APP-SRV-01"
+    domain_name: "lab.local"
+    decom_ou: "OU=Decommissioned,DC=lab,DC=local"
+    backup_dir: "/opt/decom_backups"
+  tasks:
+    - name: Export AD and DNS metadata for rollback
+      ansible.windows.win_powershell:
+        script: |
+          $comp = Get-ADComputer -Identity "{{ target_vm }}" -Properties DistinguishedName, Enabled
+          $dns  = Get-DnsServerResourceRecord -ZoneName "{{ domain_name }}" -Name "{{ target_vm }}" -RRType "A" -ErrorAction SilentlyContinue
+          $ip   = if ($dns) { $dns.RecordData.IPv4Address.IPAddressToString } else { "" }
+          $ou   = ($comp.DistinguishedName -split ',', 2)[1]
+          @{
+            vm_name     = "{{ target_vm }}"
+            original_ou = $ou
+            ip_address  = $ip
+            timestamp   = (Get-Date -Format "o")
+          } | ConvertTo-Json -Compress
+      register: ad_dns_export
+
+
+    - name: Save rollback metadata JSON to SEMAPHORE-01
+      ansible.builtin.copy:
+        content: "{{ ad_dns_export.output[0] }}"
+        dest: "{{ backup_dir }}/{{ target_vm }}_backup.json"
+        mode: "0644"
+      delegate_to: localhost
+
+
+    - name: Disable AD computer account and move to Decommissioned OU
+      ansible.windows.win_powershell:
+        script: |
+          $comp = Get-ADComputer -Identity "{{ target_vm }}"
+          Disable-ADAccount -Identity $comp
+          Move-ADObject -Identity $comp.DistinguishedName -TargetPath "{{ decom_ou }}"
+
+
+    - name: Remove DNS A record for decommissioned server
+      ansible.windows.win_powershell:
+        script: |
+          $dns = Get-DnsServerResourceRecord -ZoneName "{{ domain_name }}" -Name "{{ target_vm }}" -RRType "A" -ErrorAction SilentlyContinue
+          if ($dns) {
+            Remove-DnsServerResourceRecord -ZoneName "{{ domain_name }}" -Name "{{ target_vm }}" -RRType "A" -Force
+          }

@@ -1,0 +1,92 @@
+---
+- name: Phase 1 - Fetch Live Azure VM Inventory
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    resource_group: "rg-decom-lab"
+  tasks:
+    - name: Login to Azure CLI using scoped Service Principal
+      ansible.builtin.command: >
+        az login --service-principal
+        -u {{ lookup('env', 'AZ_APP_ID') }}
+        -p {{ lookup('env', 'AZ_PASSWORD') }}
+        --tenant {{ lookup('env', 'AZ_TENANT') }}
+      no_log: true
+      changed_when: false
+
+
+    - name: Query all existing VMs in Azure resource group
+      ansible.builtin.command: >
+        az vm list -g {{ resource_group }} --query "[].name" -o json
+      register: az_vms_raw
+      changed_when: false
+
+
+    - name: Store live Azure VM list as fact
+      ansible.builtin.set_fact:
+        live_azure_vms: "{{ az_vms_raw.stdout | from_json }}"
+
+
+- name: Phase 2 - Detect and Reconcile Orphaned AD & DNS Assets
+  hosts: dc
+  gather_facts: false
+  vars:
+    domain_name: "lab.local"
+    servers_ou: "OU=Servers,DC=lab,DC=local"
+    decom_ou: "OU=Decommissioned,DC=lab,DC=local"
+    backup_dir: "/opt/decom_backups"
+    live_vms_json: "{{ hostvars['localhost']['live_azure_vms'] | to_json }}"
+  tasks:
+    - name: Reconcile orphaned AD computer objects and DNS A records
+      ansible.windows.win_powershell:
+        script: |
+          $liveVMs = '{{ live_vms_json }}' | ConvertFrom-Json
+          $liveUpper = $liveVMs | ForEach-Object { $_.ToUpper() }
+          $orphanedAD = @()
+          $orphanedDNS = @()
+
+
+          # 1. Check AD computers in Servers OU against live Azure VMs
+          $adComputers = Get-ADComputer -SearchBase "{{ servers_ou }}" -Filter *
+          foreach ($comp in $adComputers) {
+            if ($liveUpper -notcontains $comp.Name.ToUpper()) {
+              Disable-ADAccount -Identity $comp
+              Move-ADObject -Identity $comp.DistinguishedName -TargetPath "{{ decom_ou }}"
+              $orphanedAD += $comp.Name
+            }
+          }
+
+
+          # 2. Check DNS A records for orphaned entries (exclude DC01 and zone apex)
+          $excluded = @("@", "DC01", "DOMAINDNSZONES", "FORESTDNSZONES")
+          $dnsRecords = Get-DnsServerResourceRecord -ZoneName "{{ domain_name }}" -RRType "A" -ErrorAction SilentlyContinue
+          foreach ($rec in $dnsRecords) {
+            $hostName = $rec.HostName.ToUpper()
+            if (($excluded -notcontains $hostName) -and ($liveUpper -notcontains $hostName)) {
+              Remove-DnsServerResourceRecord -ZoneName "{{ domain_name }}" -Name $rec.HostName -RRType "A" -Force
+              $orphanedDNS += $rec.HostName
+            }
+          }
+
+
+          @{
+            timestamp    = (Get-Date -Format "o")
+            live_vms     = $liveVMs
+            orphaned_ad  = $orphanedAD
+            orphaned_dns = $orphanedDNS
+          } | ConvertTo-Json -Compress
+      register: reconcile_result
+
+
+    - name: Save reconciliation audit report to SEMAPHORE-01
+      ansible.builtin.copy:
+        content: "{{ reconcile_result.output[0] }}"
+        dest: "{{ backup_dir }}/orphan_report.json"
+        mode: "0644"
+      delegate_to: localhost
+
+
+    - name: Display reconciliation summary
+      ansible.builtin.debug:
+        msg: "{{ reconcile_result.output[0] | from_json }}"
